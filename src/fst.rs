@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::{Error, Result};
 use rustfst::prelude::*;
 use std::path::Path;
 type Graph = VectorFst<TropicalWeight>;
@@ -71,14 +71,26 @@ pub struct Fst {
 impl Fst {
     /// Load a trusted OpenFst vector file. Input epsilon cycles must have nonnegative cost.
     pub fn read(file: impl AsRef<Path>) -> Result<Self> {
-        let graph = Graph::read(file.as_ref())?;
+        let path = file.as_ref();
+        Self::load(path).map_err(|source| Error::LoadFst {
+            path: path.to_owned(),
+            source,
+        })
+    }
+
+    fn load(path: &Path) -> std::result::Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let graph = Graph::read(path)?;
         let mut states = Vec::new();
         let mut edges = Vec::new();
         for s in graph.states_iter() {
             let start = edges.len();
             for a in graph.get_trs(s)?.trs() {
-                ensure!(a.ilabel <= 255 && a.olabel <= 255, "expected byte labels");
-                ensure!((a.nextstate as usize) < graph.num_states());
+                if a.ilabel > 255 || a.olabel > 255 {
+                    return Err("expected byte labels".into());
+                }
+                if a.nextstate as usize >= graph.num_states() {
+                    return Err("invalid transition destination".into());
+                }
                 edges.push(Edge {
                     input: a.ilabel,
                     output: a.olabel,
@@ -94,8 +106,10 @@ impl Fst {
             });
         }
 
-        let start = graph.start().context("missing initial state")? as usize;
-        ensure!(start < states.len());
+        let start = graph.start().ok_or("missing initial state")? as usize;
+        if start >= states.len() {
+            return Err("invalid initial state".into());
+        }
         Ok(Self {
             states,
             edges,
@@ -133,7 +147,9 @@ impl Machine<'_> {
         self.cur.best[self.g.start] = (0., 0);
     }
     pub(crate) fn rewrite(&mut self, text: &str) -> Result<Option<String>> {
-        ensure!(!text.contains('\0'), "NUL is reserved for epsilon");
+        if text.contains('\0') {
+            return Err(Error::NulInput);
+        }
         self.reset();
         let mut out = vec![];
         for b in text.bytes().chain([0]) {

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::{Error, Result};
 use itertools::Itertools;
 // Parse a nested NeMo record, keeping the field order and the original quoted values.
 pub(crate) fn record(src: &mut &str) -> Result<(usize, Vec<String>)> {
@@ -11,7 +11,7 @@ pub(crate) fn record(src: &mut &str) -> Result<(usize, Vec<String>)> {
             *src = rest;
             break;
         }
-        let i = src.find([':', ' ']).context("field name")?;
+        let i = src.find([':', ' ']).ok_or(Error::IncompleteToken)?;
         let key = &src[..i];
         *src = src[i..].trim_start_matches(' ');
         let options = if let Some(rest) = src.strip_prefix('{') {
@@ -22,14 +22,20 @@ pub(crate) fn record(src: &mut &str) -> Result<(usize, Vec<String>)> {
                 .map(|s| format!(" {key} {{ {s} }} "))
                 .collect()
         } else {
-            *src = src.strip_prefix(": ").context("colon")?;
+            *src = src
+                .strip_prefix(": ")
+                .ok_or(Error::InvalidToken("expected colon"))?;
             let end = if key == "preserve_order" {
                 preserve = true;
-                ensure!(src.starts_with("true"));
+                if !src.starts_with("true") {
+                    return Err(Error::InvalidToken("expected true"));
+                }
                 4
             } else {
-                ensure!(src.starts_with('"'));
-                src.find("\" ").context("end quote")? + 1
+                if !src.starts_with('"') {
+                    return Err(Error::InvalidToken("expected opening quote"));
+                }
+                src.find("\" ").ok_or(Error::IncompleteToken)? + 1
             };
             let val = &src[..end];
             *src = &src[end..];
@@ -37,7 +43,9 @@ pub(crate) fn record(src: &mut &str) -> Result<(usize, Vec<String>)> {
         };
         fields.push(options);
         count *= fields.len();
-        ensure!(count <= 729, "permutation limit");
+        if count > 729 {
+            return Err(Error::PermutationLimit);
+        }
     }
     let mut out = vec![];
     for order in fields
@@ -55,6 +63,20 @@ pub(crate) fn record(src: &mut &str) -> Result<(usize, Vec<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_partial_records_from_invalid_fields() {
+        assert!(matches!(
+            record(&mut r#"cardinal { integer: "one" }"#),
+            Err(Error::IncompleteToken)
+        ));
+        assert!(matches!(
+            record(&mut "preserve_order: false }"),
+            Err(Error::InvalidToken(_))
+        ));
+        let mut fields = r#"a: "a" b: "b" c: "c" d: "d" e: "e" f: "f" g: "g" }"#;
+        assert!(matches!(record(&mut fields), Err(Error::PermutationLimit)));
+    }
 
     #[test]
     fn order_and_nested_fields() -> Result<()> {

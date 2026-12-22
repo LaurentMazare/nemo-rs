@@ -1,8 +1,9 @@
 //! Offline and incremental text normalization with exported NeMo grammars.
+mod error;
 mod fst;
 mod token;
 
-use anyhow::{Context, Result, ensure};
+pub use error::{Error, Result};
 pub use fst::Fst;
 use fst::Machine;
 use std::path::Path;
@@ -17,10 +18,7 @@ pub struct Normalizer {
 impl Normalizer {
     /// Read classify.fst, verbalize.fst and optional post.fst from a grammar directory.
     pub fn load(directory: impl AsRef<Path>) -> Result<Self> {
-        let read = |name: &str| {
-            let path = directory.as_ref().join(name);
-            Fst::read(&path).with_context(|| format!("loading {}", path.display()))
-        };
+        let read = |name: &str| Fst::read(directory.as_ref().join(name));
         Ok(Self {
             classifier: read("classify.fst")?,
             verbalizer: read("verbalize.fst")?,
@@ -71,7 +69,9 @@ pub struct Stream<'a> {
 impl Stream<'_> {
     /// Feed a UTF-8 chunk and return only newly committed text, possibly empty.
     pub fn push(&mut self, chunk: &str) -> Result<String> {
-        ensure!(!chunk.contains('\0'), "NUL is reserved for epsilon");
+        if chunk.contains('\0') {
+            return Err(Error::NulInput);
+        }
         for ch in chunk.chars() {
             // Trim only at utterance boundaries, never at chunk boundaries.
             if ch.is_whitespace() {
@@ -100,16 +100,17 @@ impl Stream<'_> {
     pub fn finish(mut self) -> Result<String> {
         if self.started {
             self.advance(0)?;
-            ensure!(
-                std::str::from_utf8(&self.tagged)?.trim().is_empty(),
-                "incomplete tagged token"
-            );
+            if !std::str::from_utf8(&self.tagged)?.trim().is_empty() {
+                return Err(Error::IncompleteToken);
+            }
         }
-        if let Some(post) = self.post.as_mut().filter(|_| self.spoken) {
-            ensure!(
-                post.step(0, &mut self.output),
-                "postprocessor rejected final text"
-            );
+        if self.spoken
+            && self
+                .post
+                .as_mut()
+                .is_some_and(|post| !post.step(0, &mut self.output))
+        {
+            return Err(Error::Postprocessing);
         }
         Ok(String::from_utf8(self.output)?)
     }
@@ -125,10 +126,9 @@ impl Stream<'_> {
 
     fn advance(&mut self, b: u8) -> Result<()> {
         let old = self.tagged.len();
-        ensure!(
-            self.classifier.step(b, &mut self.tagged),
-            "no matching classification"
-        );
+        if !self.classifier.step(b, &mut self.tagged) {
+            return Err(Error::NoClassification);
+        }
         if !self.tagged[old..].contains(&b'}') {
             return Ok(());
         }
@@ -139,9 +139,11 @@ impl Stream<'_> {
             let mut rest = t
                 .trim_start()
                 .strip_prefix("tokens {")
-                .context("missing token wrapper")?;
-            let Ok((_, options)) = token::record(&mut rest) else {
-                break;
+                .ok_or(Error::InvalidToken("missing token wrapper"))?;
+            let options = match token::record(&mut rest) {
+                Ok((_, options)) => options,
+                Err(Error::IncompleteToken) => break,
+                Err(e) => return Err(e),
             };
             let used = t.len() - rest.len();
             let mut spoken = None;
@@ -153,17 +155,16 @@ impl Stream<'_> {
                     break;
                 }
             }
-            let spoken = spoken.context("no accepted field ordering")?;
+            let spoken = spoken.ok_or(Error::NoVerbalization)?;
             self.tagged.drain(..used);
             for word in spoken.split(' ').filter(|s| !s.is_empty()) {
                 let space = self.spoken.then_some(b' ');
                 let bytes = space.into_iter().chain(word.bytes());
                 if let Some(post) = &mut self.post {
                     for byte in bytes {
-                        ensure!(
-                            post.step(byte, &mut self.output),
-                            "postprocessor rejected text"
-                        );
+                        if !post.step(byte, &mut self.output) {
+                            return Err(Error::Postprocessing);
+                        }
                     }
                 } else {
                     self.output.extend(bytes);
