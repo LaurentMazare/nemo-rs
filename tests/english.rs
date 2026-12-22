@@ -32,6 +32,6 @@ fn english() -> Result<()> {
         out.push_str(&s.finish()?);
         assert_eq!(out, expected);
     }
-    assert!(n.normalize("a\0b").is_err());
+    assert!(matches!(n.normalize("a\0b"), Err(nemo_rs::Error::NulInput)));
     Ok(())
 }
