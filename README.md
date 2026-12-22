@@ -70,11 +70,11 @@ Pass valid UTF-8 chunks. Preserve whitespace between chunks and concatenate the 
 
 ## How it works
 
-The runtime uses rustfst for loading and a weighted search over active states for inference. It releases the output history shared by surviving paths, periodically discarding obsolete history. Completed classifier tokens are parsed and tried in field order permutations accepted by the verbalizer, respecting `preserve_order`. When present, the punctuation graph processes the spoken text incrementally.
+The Rust reader decodes the exported graphs directly into flat arrays. At load time it computes which bytes can follow each input-epsilon path, including whether that path can finish at end of input. The weighted search uses these sets to skip impossible paths without reading ahead or changing tie order. It releases the output history shared by surviving paths, periodically discarding obsolete history. Completed classifier tokens are parsed and tried in field order permutations accepted by the verbalizer, respecting `preserve_order`. When present, the punctuation graph processes the spoken text incrementally.
 
 - Streaming and whole-text normalization use the same code. Ambiguous inputs, especially quoted text, can delay emission until the end. There is no fixed bound on lookahead or memory.
 - Rust can differ from Python NeMo on ambiguous number readings, gender, capitalization and punctuation. Coverage varies by language. The library does not implement optional Moses punctuation processing, audio-based selection or inverse normalization.
-- `Fst::read` and `Fst::rewrite` also work with individual trusted OpenFst vector files with tropical weights and byte labels. Label zero is epsilon, so embedded NUL is unsupported. Avoid negative-cost input-epsilon cycles. Extract individual graphs before loading FAR archives.
+- `Fst::read` and `Fst::rewrite` also work with individual trusted little-endian OpenFst vector files (version 2, standard arcs) with tropical weights and byte labels. Label zero is epsilon, so embedded NUL is unsupported. Avoid negative-cost input-epsilon cycles. Extract individual graphs before loading FAR archives.
 
 ## Tests
 
