@@ -189,6 +189,21 @@ mod tests {
     }
 
     #[test]
+    fn panic_does_not_contaminate_the_next_search() {
+        let g = decode(&fixture(0)).unwrap();
+        let panic = std::panic::catch_unwind(|| {
+            let bytes = std::iter::once(b'a').chain(std::iter::once_with(|| {
+                panic!("interrupted with a pending transition")
+            }));
+            g.machine().run(bytes, &mut Vec::new()).unwrap();
+        });
+        assert!(panic.is_err());
+
+        let other = decode(&fixture(0)).unwrap();
+        assert_eq!(other.rewrite("ab").unwrap().as_deref(), Some("xz"));
+    }
+
+    #[test]
     fn rejected_input_leaves_workspace_clean() {
         let g = decode(&fixture(0)).unwrap();
         let mut m = g.machine();

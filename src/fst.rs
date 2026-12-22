@@ -77,6 +77,7 @@ impl Layer {
 // this thread. No stream borrows the workspace between calls.
 #[derive(Default)]
 struct Workspace {
+    dirty: bool,
     cur: Layer,
     next: Layer,
     nodes: Vec<(u32, u32, u32)>,
@@ -349,34 +350,51 @@ impl Machine<'_> {
         out: &mut Vec<u8>,
     ) -> Result<bool> {
         WORKSPACE.with_borrow_mut(|ws| {
-            let (mut cur, mut next) = (&mut ws.cur, &mut ws.next);
-            let size = self.g.states.len();
-            if cur.best.len() < size {
-                cur.best = vec![(0., 0); size];
-                next.best = vec![(0., 0); size];
+            // Unwinding releases the borrow but may leave inconsistent queues.
+            // Discard the whole workspace before another stream can use it.
+            if ws.dirty {
+                *ws = Workspace::default();
             }
-            self.restore(cur);
-            for b in bytes {
-                let result = self.advance(b, out, cur, next);
-                // Leave both queues clean even on rejection or overflow.
-                cur.clear();
-                if !matches!(result, Ok(true)) {
-                    next.clear();
-                    return result;
-                }
-                std::mem::swap(&mut cur, &mut next);
-                if self.nodes.len() > self.threshold.max(COMPACT_DURING_RUN) {
-                    self.save(cur);
-                    self.compact(&mut ws.nodes);
-                    self.restore(cur);
-                }
-            }
-            self.save(cur);
-            if self.nodes.len() > self.threshold {
-                self.compact(&mut ws.nodes);
-            }
-            Ok(true)
+            ws.dirty = true;
+            let result = self.run_inner(bytes, out, ws);
+            ws.dirty = false;
+            result
         })
+    }
+
+    fn run_inner(
+        &mut self,
+        bytes: impl IntoIterator<Item = u8>,
+        out: &mut Vec<u8>,
+        ws: &mut Workspace,
+    ) -> Result<bool> {
+        let (mut cur, mut next) = (&mut ws.cur, &mut ws.next);
+        let size = self.g.states.len();
+        if cur.best.len() < size {
+            cur.best = vec![(0., 0); size];
+            next.best = vec![(0., 0); size];
+        }
+        self.restore(cur);
+        for b in bytes {
+            let result = self.advance(b, out, cur, next);
+            // Leave both queues clean even on rejection or overflow.
+            cur.clear();
+            if !matches!(result, Ok(true)) {
+                next.clear();
+                return result;
+            }
+            std::mem::swap(&mut cur, &mut next);
+            if self.nodes.len() > self.threshold.max(COMPACT_DURING_RUN) {
+                self.save(cur);
+                self.compact(&mut ws.nodes);
+                self.restore(cur);
+            }
+        }
+        self.save(cur);
+        if self.nodes.len() > self.threshold {
+            self.compact(&mut ws.nodes);
+        }
+        Ok(true)
     }
 
     fn restore(&self, layer: &mut Layer) {
