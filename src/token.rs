@@ -47,6 +47,10 @@ pub(crate) fn record(src: &mut &str) -> Result<(usize, Vec<String>)> {
             return Err(Error::PermutationLimit);
         }
     }
+    // Single-field records already contain every ordering.
+    if fields.len() == 1 {
+        return Ok((count, fields.pop().unwrap()));
+    }
     let mut out = vec![];
     for order in fields
         .iter()

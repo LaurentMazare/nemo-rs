@@ -21,6 +21,8 @@ pub enum Error {
     FromUtf8(#[from] std::string::FromUtf8Error),
     #[error("NUL is reserved for epsilon")]
     NulInput,
+    #[error("transducer output history exceeds the 32-bit node limit")]
+    HistoryOverflow,
     #[error("no matching classification")]
     NoClassification,
     #[error("invalid tagged token: {0}")]

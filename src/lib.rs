@@ -104,13 +104,10 @@ impl Stream<'_> {
                 return Err(Error::IncompleteToken);
             }
         }
-        if self.spoken
-            && self
-                .post
-                .as_mut()
-                .is_some_and(|post| !post.step(0, &mut self.output))
-        {
-            return Err(Error::Postprocessing);
+        if let (true, Some(post)) = (self.spoken, &mut self.post) {
+            if !post.step(0, &mut self.output)? {
+                return Err(Error::Postprocessing);
+            }
         }
         Ok(String::from_utf8(self.output)?)
     }
@@ -126,7 +123,7 @@ impl Stream<'_> {
 
     fn advance(&mut self, b: u8) -> Result<()> {
         let old = self.tagged.len();
-        if !self.classifier.step(b, &mut self.tagged) {
+        if !self.classifier.step(b, &mut self.tagged)? {
             return Err(Error::NoClassification);
         }
         if !self.tagged[old..].contains(&b'}') {
@@ -162,7 +159,7 @@ impl Stream<'_> {
                 let bytes = space.into_iter().chain(word.bytes());
                 if let Some(post) = &mut self.post {
                     for byte in bytes {
-                        if !post.step(byte, &mut self.output) {
+                        if !post.step(byte, &mut self.output)? {
                             return Err(Error::Postprocessing);
                         }
                     }
