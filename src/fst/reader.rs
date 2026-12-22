@@ -55,6 +55,8 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Fst> {
         ));
     }
     let flags = r.u32()?;
+    // The shared OpenFst header can set IS_ALIGNED (0x4), but vector
+    // writers still serialize states and arcs sequentially without padding.
     if flags & !7 != 0 {
         return Err(invalid("unsupported FST flags"));
     }
@@ -87,7 +89,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Fst> {
         let first = edges.len();
         let mut sorted = true;
         let mut last = 0;
-        for arc in r.take(count * 16)?.as_chunks::<16>().0 {
+        for arc in r.take(count * 16)?.chunks_exact(16) {
             let input = u32::from_le_bytes(arc[0..4].try_into().unwrap());
             let output = u32::from_le_bytes(arc[4..8].try_into().unwrap());
             let cost = f32::from_le_bytes(arc[8..12].try_into().unwrap());
@@ -131,16 +133,27 @@ mod tests {
     use super::*;
 
     // A one-state transducer with unsorted, tied alternatives for 'a'.
-    fn fixture() -> Vec<u8> {
+    fn fixture(flags: u32) -> Vec<u8> {
         let mut data = 0x7eb2fdd6u32.to_le_bytes().to_vec();
         for name in [b"vector".as_slice(), b"standard"] {
             data.extend((name.len() as u32).to_le_bytes());
             data.extend(name);
         }
         data.extend(2u32.to_le_bytes());
-        data.extend(0u32.to_le_bytes());
+        data.extend(flags.to_le_bytes());
         for v in [0i64, 0, 1, 3] {
             data.extend(v.to_le_bytes());
+        }
+        for (bit, symbol) in [(1, b'a'), (2, b'x')] {
+            if flags & bit != 0 {
+                data.extend(2_125_658_996u32.to_le_bytes());
+                data.extend(0u32.to_le_bytes()); // empty table name
+                data.extend((i64::from(symbol) + 1).to_le_bytes()); // next key
+                data.extend(1i64.to_le_bytes()); // one entry
+                data.extend(1u32.to_le_bytes());
+                data.push(symbol);
+                data.extend(i64::from(symbol).to_le_bytes());
+            }
         }
         data.extend(0f32.to_le_bytes());
         data.extend(3i64.to_le_bytes());
@@ -154,15 +167,37 @@ mod tests {
     }
 
     #[test]
+    fn symbol_tables_and_alignment_flag() {
+        for flags in 0..=7 {
+            let g = decode(&fixture(flags)).unwrap();
+            assert_eq!(
+                g.rewrite("ab").unwrap().as_deref(),
+                Some("xz"),
+                "flags {flags}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_symbol_tables() {
+        // The fixed header is 66 bytes. Truncate within either symbol table.
+        let data = fixture(3);
+        let symbols_len = data.len() - fixture(0).len();
+        for end in 66..66 + symbols_len {
+            assert!(decode(&data[..end]).is_err());
+        }
+    }
+
+    #[test]
     fn stable_ties_and_long_history() {
-        let g = decode(&fixture()).unwrap();
+        let g = decode(&fixture(0)).unwrap();
         let actual = g.rewrite(&"ab".repeat(40000)).unwrap().unwrap();
         assert_eq!(actual, "xz".repeat(40000));
     }
 
     #[test]
     fn rejects_truncated_or_invalid_records() {
-        let data = fixture();
+        let data = fixture(0);
         for n in 0..data.len() {
             assert!(decode(&data[..n]).is_err());
         }

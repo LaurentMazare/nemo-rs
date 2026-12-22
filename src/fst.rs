@@ -24,13 +24,28 @@ struct Layer {
     // One-based history ids let zero-filled memory represent unvisited states.
     best: Vec<(f32, u32)>,
 }
+
+fn next_history_id(len: usize) -> Result<u32> {
+    if len >= u32::MAX as usize {
+        return Err(Error::HistoryOverflow);
+    }
+    Ok(len as u32 + 1)
+}
+
 impl Layer {
     fn clear(&mut self) {
         for i in self.ids.drain(..) {
             self.best[i].1 = 0;
         }
     }
-    fn relax(&mut self, e: Edge, (cost, parent): (f32, u32), nodes: &mut Vec<(u32, u8, u32)>) {
+    // Keep error propagation inline on the per-transition hot path.
+    #[inline(always)]
+    fn relax(
+        &mut self,
+        e: Edge,
+        (cost, parent): (f32, u32),
+        nodes: &mut Vec<(u32, u8, u32)>,
+    ) -> Result<()> {
         let new = cost + e.cost;
         let entry = &mut self.best[e.dest as usize];
         let old = if entry.1 == 0 { f32::INFINITY } else { entry.0 };
@@ -39,11 +54,13 @@ impl Layer {
             let id = if e.output == 0 {
                 parent
             } else {
+                let id = next_history_id(nodes.len())?;
                 nodes.push((parent, e.output, nodes[parent as usize - 1].2 + 1));
-                u32::try_from(nodes.len()).expect("output history exhausted")
+                id
             };
             *entry = (new, id);
         }
+        Ok(())
     }
 }
 
@@ -206,7 +223,7 @@ impl Machine<'_> {
         self.reset();
         let mut out = vec![];
         for b in text.bytes().chain([0]) {
-            if !self.step(b, &mut out) {
+            if !self.step(b, &mut out)? {
                 return Ok(None);
             }
         }
@@ -249,7 +266,7 @@ impl Machine<'_> {
         self.threshold = 32768.max(len * 2);
     }
     // Requeue improved epsilon paths. Zero as input signals end of stream.
-    pub(crate) fn step(&mut self, byte: u8, out: &mut Vec<u8>) -> bool {
+    pub(crate) fn step(&mut self, byte: u8, out: &mut Vec<u8>) -> Result<bool> {
         if self.nodes.len() > self.threshold {
             self.compact();
         }
@@ -270,7 +287,7 @@ impl Machine<'_> {
             let mut j = 0;
             while j < arcs.len() && arcs[j].input == 0 {
                 if g.masks[arcs[j].mask as usize][word] & bit != 0 {
-                    cur.relax(arcs[j], h, nodes);
+                    cur.relax(arcs[j], h, nodes)?;
                 }
                 j += 1;
             }
@@ -283,7 +300,7 @@ impl Machine<'_> {
                 if st.index != 0 {
                     let t = &g.ranges[st.index as usize - 1];
                     for &e in &arcs[t[b as usize] as usize..t[b as usize + 1] as usize] {
-                        next.relax(e, h, nodes);
+                        next.relax(e, h, nodes)?;
                     }
                     continue;
                 }
@@ -296,7 +313,7 @@ impl Machine<'_> {
                         break;
                     }
                     if e.input == b {
-                        next.relax(e, h, nodes);
+                        next.relax(e, h, nodes)?;
                     }
                 }
             }
@@ -305,12 +322,12 @@ impl Machine<'_> {
         // Before the next input byte every path descends from one of these histories.
         let shared = if b == 0 {
             if !best.0.is_finite() {
-                return false;
+                return Ok(false);
             }
             best.1
         } else {
             if next.ids.is_empty() {
-                return false;
+                return Ok(false);
             }
             let depth = |id: u32| nodes[id as usize - 1].2;
             let mut common = next.best[next.ids[0]].1;
@@ -344,13 +361,24 @@ impl Machine<'_> {
         self.sent = shared;
         cur.clear();
         std::mem::swap(cur, next);
-        true
+        Ok(true)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_id_limit() -> Result<()> {
+        let limit = u32::MAX as usize;
+        assert_eq!(next_history_id(limit - 1)?, u32::MAX);
+        assert!(matches!(
+            next_history_id(limit),
+            Err(Error::HistoryOverflow)
+        ));
+        Ok(())
+    }
 
     #[test]
     fn delay_ambiguous_output_and_choose_lowest_final_cost() -> Result<()> {
@@ -425,13 +453,13 @@ mod tests {
         assert!(graph.rewrite("b")?.is_none());
         let mut m = graph.machine();
         let mut bytes = Vec::new();
-        assert!(m.step(b'a', &mut bytes));
+        assert!(m.step(b'a', &mut bytes)?);
         assert!(bytes.is_empty());
         m.compact();
-        assert!(m.step(b'b', &mut bytes));
+        assert!(m.step(b'b', &mut bytes)?);
         assert_eq!(bytes, b"y");
         m.compact();
-        assert!(m.step(0, &mut bytes));
+        assert!(m.step(0, &mut bytes)?);
         assert_eq!(bytes, b"yz");
         Ok(())
     }
