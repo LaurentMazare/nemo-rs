@@ -1,0 +1,12 @@
+[package]
+name = "nemo-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Pure Rust inference for exported NeMo text normalization grammars"
+license = "MIT OR Apache-2.0"
+exclude = ["grammars/"]
+
+[dependencies]
+anyhow = "1"
+itertools = "0.14"
+rustfst = "1.3.1"
