@@ -1,6 +1,7 @@
 use crate::{Error, Result};
 use std::path::Path;
 
+mod chains;
 mod reader;
 
 #[derive(Clone, Copy)]
@@ -17,6 +18,13 @@ struct State {
     final_cost: f32,
     // One-based index into ranges, or zero for a sparse state.
     index: u32,
+}
+// Keep the common forced transitions in the state itself, so following
+// one does not require fetching a second cache line from the arc array.
+enum Action {
+    Epsilon(Edge, u32),
+    Forward { next: u32, tail: u32 },
+    Branch(State),
 }
 #[derive(Default)]
 struct Layer {
@@ -43,19 +51,20 @@ impl Layer {
     fn relax(
         &mut self,
         e: Edge,
+        output: u32,
         (cost, parent): (f32, u32),
-        nodes: &mut Vec<(u32, u8, u32)>,
+        nodes: &mut Vec<(u32, u32, u32)>,
     ) -> Result<()> {
         let new = cost + e.cost;
         let entry = &mut self.best[e.dest as usize];
         let old = if entry.1 == 0 { f32::INFINITY } else { entry.0 };
         if new < old {
             self.ids.push(e.dest as usize);
-            let id = if e.output == 0 {
+            let id = if output == 0 {
                 parent
             } else {
                 let id = next_history_id(nodes.len())?;
-                nodes.push((parent, e.output, nodes[parent as usize - 1].2 + 1));
+                nodes.push((parent, output, nodes[parent as usize - 1].2 + 1));
                 id
             };
             *entry = (new, id);
@@ -68,16 +77,18 @@ pub(crate) struct Machine<'a> {
     g: &'a Fst,
     cur: Layer,
     next: Layer,
-    nodes: Vec<(u32, u8, u32)>,
+    nodes: Vec<(u32, u32, u32)>,
     sent: u32,
     threshold: usize,
 }
 /// Immutable tropical-weight transducer using UTF-8 byte labels and zero for epsilon.
 pub struct Fst {
-    states: Vec<State>,
+    states: Vec<Action>,
     edges: Vec<Edge>,
     start: usize,
     ranges: Vec<[u16; 257]>,
+    // Labels 1..=255 are bytes. Larger labels index reversed output strings.
+    strings: Vec<Box<[u8]>>,
     masks: Vec<[u64; 4]>,
 }
 impl Fst {
@@ -177,13 +188,33 @@ impl Fst {
                 state.index = ranges.len() as u32;
             }
         }
+        let (states, strings) = chains::compile(states, &mut edges, start);
         Self {
+            strings,
             ranges,
             states,
             edges,
             start,
             masks,
         }
+    }
+    #[inline(always)]
+    fn matching<'a>(&'a self, st: &State, arcs: &'a [Edge], byte: u8) -> &'a [Edge] {
+        if st.index != 0 {
+            let t = &self.ranges[st.index as usize - 1];
+            let i = byte as usize;
+            return &self.edges[st.start + t[i] as usize..st.start + t[i + 1] as usize];
+        }
+        let start = if arcs.len() > 12 {
+            arcs.partition_point(|e| e.input < byte)
+        } else {
+            arcs.iter()
+                .position(|e| e.input >= byte)
+                .unwrap_or(arcs.len())
+        };
+        let tail = &arcs[start..];
+        let count = tail.iter().take_while(|e| e.input == byte).count();
+        &tail[..count]
     }
     /// Return the lowest-cost rewrite, or None if no path accepts the input.
     pub fn rewrite(&self, text: &str) -> Result<Option<String>> {
@@ -202,27 +233,53 @@ impl Fst {
             sent: 0,
             threshold: 32768,
         };
-        m.reset();
+        m.reset(self.start, 0.);
         m
     }
 }
 impl Machine<'_> {
-    fn reset(&mut self) {
+    fn reset(&mut self, state: usize, cost: f32) {
         self.cur.clear();
         self.next.clear();
         self.nodes.clear();
         self.sent = 1;
-        self.cur.ids.push(self.g.start);
-        self.cur.best[self.g.start] = (0., 1);
+        self.cur.ids.push(state);
+        self.cur.best[state] = (cost, 1);
         self.nodes.push((0, 0, 0));
     }
     pub(crate) fn rewrite(&mut self, text: &str) -> Result<Option<String>> {
         if text.contains('\0') {
             return Err(Error::NulInput);
         }
-        self.reset();
-        let mut out = vec![];
-        for b in text.bytes().chain([0]) {
+        let mut out = Vec::with_capacity(text.len());
+        let mut state = self.g.start;
+        let mut cost = 0.;
+        // A verbalizer often has only one path through the token wrapper.
+        // Emit directly until the first choice, retaining the exact path cost.
+        let mut remaining = text.as_bytes();
+        while let Some((&b, tail)) = remaining.split_first() {
+            let Action::Branch(st) = &self.g.states[state] else {
+                break;
+            };
+            let arcs = &self.g.edges[st.start..st.end];
+            if arcs.first().is_some_and(|e| e.input == 0) {
+                break;
+            }
+            let [e] = self.g.matching(st, arcs, b) else {
+                break;
+            };
+            cost += e.cost;
+            if cost == f32::INFINITY {
+                return Ok(None);
+            }
+            if e.output != 0 {
+                out.push(e.output);
+            }
+            state = e.dest as usize;
+            remaining = tail;
+        }
+        self.reset(state, cost);
+        for b in remaining.iter().copied().chain([0]) {
             if !self.step(b, &mut out)? {
                 return Ok(None);
             }
@@ -282,12 +339,31 @@ impl Machine<'_> {
             let s = cur.ids[i];
             i += 1;
             let h = cur.best[s];
-            let st = &g.states[s];
+            let st = match &g.states[s] {
+                Action::Forward { next, tail } => {
+                    // With other paths queued, preserve breadth-first tie order.
+                    // Otherwise no other path can enter this private chain.
+                    let d = if i == cur.ids.len() { tail } else { next };
+                    let entry = &mut cur.best[*d as usize];
+                    if entry.1 == 0 || h.0 < entry.0 {
+                        *entry = h;
+                        cur.ids.push(*d as usize);
+                    }
+                    continue;
+                }
+                Action::Epsilon(e, label) => {
+                    if g.masks[e.mask as usize][word] & bit != 0 {
+                        cur.relax(*e, *label, h, nodes)?;
+                    }
+                    continue;
+                }
+                Action::Branch(st) => st,
+            };
             let arcs = &g.edges[st.start..st.end];
             let mut j = 0;
             while j < arcs.len() && arcs[j].input == 0 {
                 if g.masks[arcs[j].mask as usize][word] & bit != 0 {
-                    cur.relax(arcs[j], h, nodes)?;
+                    cur.relax(arcs[j], arcs[j].output as u32, h, nodes)?;
                 }
                 j += 1;
             }
@@ -297,24 +373,8 @@ impl Machine<'_> {
                     best = (cost, h.1);
                 }
             } else {
-                if st.index != 0 {
-                    let t = &g.ranges[st.index as usize - 1];
-                    for &e in &arcs[t[b as usize] as usize..t[b as usize + 1] as usize] {
-                        next.relax(e, h, nodes)?;
-                    }
-                    continue;
-                }
-                let mut a = &arcs[j..];
-                if a.len() > 12 {
-                    a = &a[a.partition_point(|e| e.input < b)..];
-                }
-                for &e in a {
-                    if e.input > b {
-                        break;
-                    }
-                    if e.input == b {
-                        next.relax(e, h, nodes)?;
-                    }
+                for &e in g.matching(st, &arcs[j..], b) {
+                    next.relax(e, e.output as u32, h, nodes)?;
                 }
             }
         }
@@ -354,7 +414,11 @@ impl Machine<'_> {
         let mut id = shared;
         while id != sent {
             let (p, c, _) = nodes[id as usize - 1];
-            out.push(c);
+            if c <= 255 {
+                out.push(c as u8);
+            } else {
+                out.extend_from_slice(&g.strings[(c - 256) as usize]);
+            }
             id = p;
         }
         out[start..].reverse();
