@@ -189,6 +189,18 @@ mod tests {
     }
 
     #[test]
+    fn rejected_input_leaves_workspace_clean() {
+        let g = decode(&fixture(0)).unwrap();
+        let mut m = g.machine();
+        let mut out = Vec::new();
+        assert!(m.step(b'a', &mut out).unwrap());
+        assert_eq!(g.rewrite("aba!").unwrap(), None);
+        assert!(m.run([b'b', 0], &mut out).unwrap());
+        assert_eq!(out, b"xz");
+        assert_eq!(g.rewrite("ba").unwrap().as_deref(), Some("zx"));
+    }
+
+    #[test]
     fn stable_ties_and_long_history() {
         let g = decode(&fixture(0)).unwrap();
         let actual = g.rewrite(&"ab".repeat(40000)).unwrap().unwrap();
