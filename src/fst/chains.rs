@@ -161,7 +161,7 @@ mod tests {
         assert!(out.is_empty());
         assert!(machine.step(b'c', &mut out)?);
         assert_eq!(out, "é.".as_bytes());
-        machine.compact();
+        machine.compact(&mut Vec::new());
         assert!(machine.step(0, &mut out)?);
         assert_eq!(out, "é.".as_bytes());
         Ok(())

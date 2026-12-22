@@ -73,10 +73,29 @@ impl Layer {
     }
 }
 
-pub(crate) struct Machine<'a> {
-    g: &'a Fst,
+// Reuse dense search layers and compaction scratch across all machines on
+// this thread. No stream borrows the workspace between calls.
+#[derive(Default)]
+struct Workspace {
+    dirty: bool,
     cur: Layer,
     next: Layer,
+    nodes: Vec<(u32, u32, u32)>,
+}
+
+thread_local! {
+    static WORKSPACE: std::cell::RefCell<Workspace> = std::cell::RefCell::default();
+}
+
+// Trim dead history more aggressively between calls, when a stream
+// could be idle for a long time. Double the threshold for long live paths.
+const COMPACT_AT: usize = 128;
+const COMPACT_DURING_RUN: usize = 32768;
+
+pub(crate) struct Machine<'a> {
+    g: &'a Fst,
+    // Preserve queue order, including repeated entries after cost improvements.
+    active: Vec<(usize, (f32, u32))>,
     nodes: Vec<(u32, u32, u32)>,
     sent: u32,
     threshold: usize,
@@ -221,17 +240,12 @@ impl Fst {
         self.machine().rewrite(text)
     }
     pub(crate) fn machine(&self) -> Machine<'_> {
-        let layer = || Layer {
-            ids: vec![],
-            best: vec![(0., 0); self.states.len()],
-        };
         let mut m = Machine {
             g: self,
-            cur: layer(),
-            next: layer(),
+            active: vec![],
             nodes: vec![],
             sent: 0,
-            threshold: 32768,
+            threshold: COMPACT_AT,
         };
         m.reset(self.start, 0.);
         m
@@ -239,12 +253,11 @@ impl Fst {
 }
 impl Machine<'_> {
     fn reset(&mut self, state: usize, cost: f32) {
-        self.cur.clear();
-        self.next.clear();
+        self.active.clear();
         self.nodes.clear();
         self.sent = 1;
-        self.cur.ids.push(state);
-        self.cur.best[state] = (cost, 1);
+        self.threshold = COMPACT_AT;
+        self.active.push((state, (cost, 1)));
         self.nodes.push((0, 0, 0));
     }
     pub(crate) fn rewrite(&mut self, text: &str) -> Result<Option<String>> {
@@ -279,60 +292,137 @@ impl Machine<'_> {
             remaining = tail;
         }
         self.reset(state, cost);
-        for b in remaining.iter().copied().chain([0]) {
-            if !self.step(b, &mut out)? {
-                return Ok(None);
-            }
+        if !self.run(remaining.iter().copied().chain([0]), &mut out)? {
+            return Ok(None);
         }
         Ok(Some(String::from_utf8(out)?))
     }
-    // Drop dead branches and the already emitted prefix. Re-index live paths
-    // in creation order so every parent has been translated before its children.
-    fn compact(&mut self) {
-        let mut map = vec![0u32; self.nodes.len() + 1];
-        for &s in &self.cur.ids {
-            let mut id = self.cur.best[s].1;
-            while id != self.sent && map[id as usize] == 0 {
-                map[id as usize] = 1;
-                id = self.nodes[id as usize - 1].0;
+    // Copy only live paths. A depth of zero marks an already copied node,
+    // with its new id in the parent field. All active paths descend from
+    // sent, which becomes the root of the compacted history.
+    fn compact(&mut self, scratch: &mut Vec<(u32, u32, u32)>) {
+        scratch.clear();
+        scratch.push((0, 0, 0));
+        self.nodes[self.sent as usize - 1] = (1, 0, 0);
+        for (_, (_, id)) in &mut self.active {
+            let start = scratch.len();
+            let mut cursor = *id;
+            let mut parent = loop {
+                let node = self.nodes[cursor as usize - 1];
+                if node.2 == 0 {
+                    break node.0;
+                }
+                scratch.push((cursor, node.1, 0));
+                cursor = node.0;
+            };
+            let mut depth = scratch[parent as usize - 1].2;
+            // Rebuild parents before children, preserving shared ancestors.
+            scratch[start..].reverse();
+            for (i, node) in scratch.iter_mut().enumerate().skip(start) {
+                let old = node.0;
+                depth += 1;
+                *node = (parent, node.1, depth);
+                parent = (i + 1) as u32;
+                self.nodes[old as usize - 1] = (parent, 0, 0);
             }
+            *id = parent;
         }
-        let mut len = 1usize;
-        map[self.sent as usize] = 1;
-        self.nodes[0] = (0, 0, 0);
-        for i in 1..map.len() {
-            if map[i] == 0 || i == self.sent as usize {
-                continue;
-            }
-            let (prev, c, _) = self.nodes[i - 1];
-            let p = map[prev as usize];
-            let depth = self.nodes[p as usize - 1].2 + 1;
-            self.nodes[len] = (p, c, depth);
-            len += 1;
-            map[i] = len as u32;
+        self.nodes.clear();
+        self.nodes.extend_from_slice(scratch);
+        // Avoid pinning a pathological utterance on a long-lived worker.
+        if scratch.capacity() > 2 * COMPACT_DURING_RUN {
+            *scratch = Vec::new();
         }
-        // Repeated visits to a state are possible after a cheaper path is found.
-        let mut seen = std::collections::HashSet::new();
-        for &s in &self.cur.ids {
-            if seen.insert(s) {
-                self.cur.best[s].1 = map[self.cur.best[s].1 as usize];
-            }
-        }
-        self.nodes.truncate(len);
         self.sent = 1;
-        self.threshold = 32768.max(len * 2);
+        self.threshold = COMPACT_AT.max(self.nodes.len() * 2);
+        if self.nodes.capacity() > self.threshold * 2 {
+            self.nodes.shrink_to(self.threshold);
+        }
     }
     // Requeue improved epsilon paths. Zero as input signals end of stream.
     pub(crate) fn step(&mut self, byte: u8, out: &mut Vec<u8>) -> Result<bool> {
-        if self.nodes.len() > self.threshold {
-            self.compact();
+        self.run([byte], out)
+    }
+
+    pub(crate) fn run(
+        &mut self,
+        bytes: impl IntoIterator<Item = u8>,
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
+        WORKSPACE.with_borrow_mut(|ws| {
+            // Unwinding releases the borrow but may leave inconsistent queues.
+            // Discard the whole workspace before another stream can use it.
+            if ws.dirty {
+                *ws = Workspace::default();
+            }
+            ws.dirty = true;
+            let result = self.run_inner(bytes, out, ws);
+            ws.dirty = false;
+            result
+        })
+    }
+
+    fn run_inner(
+        &mut self,
+        bytes: impl IntoIterator<Item = u8>,
+        out: &mut Vec<u8>,
+        ws: &mut Workspace,
+    ) -> Result<bool> {
+        let (mut cur, mut next) = (&mut ws.cur, &mut ws.next);
+        let size = self.g.states.len();
+        if cur.best.len() < size {
+            cur.best = vec![(0., 0); size];
+            next.best = vec![(0., 0); size];
         }
-        let b = byte;
+        self.restore(cur);
+        for b in bytes {
+            let result = self.advance(b, out, cur, next);
+            // Leave both queues clean even on rejection or overflow.
+            cur.clear();
+            if !matches!(result, Ok(true)) {
+                next.clear();
+                return result;
+            }
+            std::mem::swap(&mut cur, &mut next);
+            if self.nodes.len() > self.threshold.max(COMPACT_DURING_RUN) {
+                self.save(cur);
+                self.compact(&mut ws.nodes);
+                self.restore(cur);
+            }
+        }
+        self.save(cur);
+        if self.nodes.len() > self.threshold {
+            self.compact(&mut ws.nodes);
+        }
+        Ok(true)
+    }
+
+    fn restore(&self, layer: &mut Layer) {
+        for &(s, h) in &self.active {
+            layer.ids.push(s);
+            layer.best[s] = h;
+        }
+    }
+
+    fn save(&mut self, layer: &mut Layer) {
+        self.active.clear();
+        self.active
+            .extend(layer.ids.iter().map(|&s| (s, layer.best[s])));
+        layer.clear();
+    }
+
+    fn advance(
+        &mut self,
+        b: u8,
+        out: &mut Vec<u8>,
+        cur: &mut Layer,
+        next: &mut Layer,
+    ) -> Result<bool> {
         let word = b as usize / 64;
         let bit = 1u64 << (b % 64);
         let g = self.g;
         let sent = self.sent;
-        let (cur, next, nodes) = (&mut self.cur, &mut self.next, &mut self.nodes);
+        let nodes = &mut self.nodes;
         let mut best = (f32::INFINITY, 0);
         let mut i = 0;
         while i < cur.ids.len() {
@@ -423,8 +513,7 @@ impl Machine<'_> {
         }
         out[start..].reverse();
         self.sent = shared;
-        cur.clear();
-        std::mem::swap(cur, next);
+
         Ok(true)
     }
 }
@@ -519,10 +608,10 @@ mod tests {
         let mut bytes = Vec::new();
         assert!(m.step(b'a', &mut bytes)?);
         assert!(bytes.is_empty());
-        m.compact();
+        m.compact(&mut vec![]);
         assert!(m.step(b'b', &mut bytes)?);
         assert_eq!(bytes, b"y");
-        m.compact();
+        m.compact(&mut vec![]);
         assert!(m.step(0, &mut bytes)?);
         assert_eq!(bytes, b"yz");
         Ok(())

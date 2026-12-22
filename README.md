@@ -68,6 +68,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Pass valid UTF-8 chunks. Preserve whitespace between chunks and concatenate the returned strings verbatim. A push may return an empty string. Call `finish()` once at the end, even after punctuation. Discard a stream if any call fails.
 
+Each worker thread reuses one pair of search tables across streams and languages. The tables grow to fit the largest graph processed on that thread and remain allocated until it exits. Each stream keeps its active paths, output history and text buffers between calls. Streams can move between threads.
+
 ## How it works
 
 The Rust reader decodes the exported graphs directly into flat arrays. At load time it computes which bytes can follow each input-epsilon path, including whether that path can finish at end of input. The weighted search uses these sets to skip impossible paths without reading ahead or changing tie order. It releases the output history shared by surviving paths, periodically discarding obsolete history. Completed classifier tokens are parsed and tried in field order permutations accepted by the verbalizer, respecting `preserve_order`. When present, the punctuation graph processes the spoken text incrementally.

@@ -72,26 +72,29 @@ impl Stream<'_> {
         if chunk.contains('\0') {
             return Err(Error::NulInput);
         }
-        for ch in chunk.chars() {
-            // Trim only at utterance boundaries, never at chunk boundaries.
-            if ch.is_whitespace() {
-                if self.started {
-                    self.whitespace.push(ch);
-                }
-                continue;
-            }
+        // Defer trailing whitespace until we know it is internal. Keep
+        // the dense workspace through the entire chunk, then release it
+        // before invoking the verbalizer and postprocessor.
+        let chunk = if self.started {
+            chunk
+        } else {
+            chunk.trim_start()
+        };
+        let text = chunk.trim_end();
+        if !text.is_empty() {
             self.started = true;
-            if !self.whitespace.is_empty() {
-                let mut spaces = std::mem::take(&mut self.whitespace);
-                for b in spaces.bytes() {
-                    self.advance(b)?;
-                }
-                spaces.clear();
-                self.whitespace = spaces;
+            let old = self.tagged.len();
+            let bytes = self.whitespace.bytes().chain(text.bytes());
+            if !self.classifier.run(bytes, &mut self.tagged)? {
+                return Err(Error::NoClassification);
             }
-            for b in ch.encode_utf8(&mut [0; 4]).bytes() {
-                self.advance(b)?;
+            self.whitespace.clear();
+            if self.tagged[old..].contains(&b'}') {
+                self.verbalize()?;
             }
+        }
+        if self.started {
+            self.whitespace.push_str(&chunk[text.len()..]);
         }
         self.take_output()
     }
@@ -99,7 +102,10 @@ impl Stream<'_> {
     /// Select the best final paths, flush the last token and consume the stream.
     pub fn finish(mut self) -> Result<String> {
         if self.started {
-            self.advance(0)?;
+            if !self.classifier.step(0, &mut self.tagged)? {
+                return Err(Error::NoClassification);
+            }
+            self.verbalize()?;
             if !std::str::from_utf8(&self.tagged)?.trim().is_empty() {
                 return Err(Error::IncompleteToken);
             }
@@ -121,18 +127,14 @@ impl Stream<'_> {
         Ok(String::from_utf8(self.output.drain(..n).collect())?)
     }
 
-    fn advance(&mut self, b: u8) -> Result<()> {
-        let old = self.tagged.len();
-        if !self.classifier.step(b, &mut self.tagged)? {
-            return Err(Error::NoClassification);
-        }
-        if !self.tagged[old..].contains(&b'}') {
+    fn verbalize(&mut self) -> Result<()> {
+        // Only parse through the last closing brace. Any trailing partial
+        // UTF-8 sequence belongs to an unfinished token.
+        let Some(end) = self.tagged.iter().rposition(|&x| x == b'}') else {
             return Ok(());
-        }
-        // An emission can close a nested field or several tokens, and may
-        // include the first bytes of a multibyte character in the next token.
-        while let Some(end) = self.tagged.iter().rposition(|&x| x == b'}') {
-            let t = std::str::from_utf8(&self.tagged[..=end])?;
+        };
+        let mut t = std::str::from_utf8(&self.tagged[..=end])?;
+        while !t.is_empty() {
             let mut rest = t
                 .trim_start()
                 .strip_prefix("tokens {")
@@ -142,7 +144,7 @@ impl Stream<'_> {
                 Err(Error::IncompleteToken) => break,
                 Err(e) => return Err(e),
             };
-            let used = t.len() - rest.len();
+            t = rest;
             let mut spoken = None;
             for fields in options {
                 spoken = self
@@ -153,15 +155,13 @@ impl Stream<'_> {
                 }
             }
             let spoken = spoken.ok_or(Error::NoVerbalization)?;
-            self.tagged.drain(..used);
+
             for word in spoken.split(' ').filter(|s| !s.is_empty()) {
                 let space = self.spoken.then_some(b' ');
                 let bytes = space.into_iter().chain(word.bytes());
                 if let Some(post) = &mut self.post {
-                    for byte in bytes {
-                        if !post.step(byte, &mut self.output)? {
-                            return Err(Error::Postprocessing);
-                        }
+                    if !post.run(bytes, &mut self.output)? {
+                        return Err(Error::Postprocessing);
                     }
                 } else {
                     self.output.extend(bytes);
@@ -169,6 +169,7 @@ impl Stream<'_> {
                 self.spoken = true;
             }
         }
+        self.tagged.drain(..end + 1 - t.len());
         Ok(())
     }
 }
