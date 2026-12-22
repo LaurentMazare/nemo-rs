@@ -1,22 +1,35 @@
 # nemo-rs
 
-Normalize written English for speech synthesis in pure Rust, either one utterance at a time or as text arrives. Python and Pynini compile NeMo's rules offline. At runtime the Rust process only needs three binary graphs.
+Normalize English, French, German, Spanish and Portuguese text for speech synthesis in pure Rust, either one utterance at a time or as text arrives. Python and Pynini compile NeMo's rules offline. At runtime the Rust process loads the graphs for the selected language.
 
-## Export the English rules
+## Export language rules
 
 Use a Rust toolchain supporting edition 2024. The exporter was tested on Linux with Python 3.12 and [NeMo-text-processing](https://github.com/NVIDIA/NeMo-text-processing) at commit `f884147ccf39f2ccac3485288ce1246f15c5bf98`. Run from this repository with a sibling NeMo checkout, adjusting the path as needed.
 
 ```sh
 uv venv --python 3.12
 uv pip install -r examples/requirements.txt
-PYTHONPATH=../NeMo-text-processing .venv/bin/python examples/export.py grammars/en
+export PYTHONPATH=../NeMo-text-processing
+# Export just French
+.venv/bin/python examples/export.py --language fr
+# Or export all five languages
+for lang in en fr de es pt; do
+    .venv/bin/python examples/export.py --language "$lang" || exit 1
+done
 ```
 
-[export.py](examples/export.py) builds the deterministic, cased English normalizer. Keep the resulting `classify.fst`, `verbalize.fst` and `post.fst` together. Generated graphs are ignored by Git. For reproducible deployments, version the actual files as a set. Rebuilding can change the ordering of competing paths and affect outputs such as domain name capitalization.
+[export.py](examples/export.py) builds the deterministic, cased normalizer in `grammars/<language>`. English is the default. An optional positional argument overrides the directory. Use a separate directory for each language.
+
+All five languages require `classify.fst` and `verbalize.fst`. English and Portuguese also export `post.fst`. Rust applies it when present. French, German and Spanish keep NeMo's default spacing, which can include spaces before punctuation.
+
+Generated graphs are ignored by Git. For reproducible deployments, version the actual files as a set. Rebuilding can change the ordering of competing paths and affect outputs such as domain name capitalization.
 
 ## Run in Rust
 
 ```sh
+cargo run --release --example normalize -- grammars/fr '3,14'
+# trois virgule quatorze
+
 cargo run --release --example normalize -- grammars/en 'I bought 12kg of apples for $5.'
 # I bought twelve kilograms of apples for five dollars.
 
@@ -35,7 +48,7 @@ The [normalize example](examples/normalize.rs) also reads one utterance per line
 
 ## Use as a library
 
-Add `nemo-rs = { path = "../nemo-rs" }` to your dependencies. Load the graphs once and use a separate stream per utterance.
+Add `nemo-rs = { path = "../nemo-rs" }` to your dependencies. Load one normalizer per language and use a separate stream per utterance. Choose the directory explicitly based on your TTS language. There is no automatic language detection.
 
 ```rust
 use nemo_rs::Normalizer;
@@ -57,19 +70,29 @@ Pass valid UTF-8 chunks. Preserve whitespace between chunks and concatenate the 
 
 ## How it works
 
-The runtime uses rustfst for loading and a weighted search over active states for inference. It releases the output history shared by surviving paths, periodically discarding obsolete history. Completed classifier tokens are parsed and tried in field order permutations accepted by the verbalizer, respecting `preserve_order`. The punctuation graph processes the spoken text incrementally.
+The runtime uses rustfst for loading and a weighted search over active states for inference. It releases the output history shared by surviving paths, periodically discarding obsolete history. Completed classifier tokens are parsed and tried in field order permutations accepted by the verbalizer, respecting `preserve_order`. When present, the punctuation graph processes the spoken text incrementally.
 
 - Streaming and whole-text normalization use the same code. Ambiguous inputs, especially quoted text, can delay emission until the end. There is no fixed bound on lookahead or memory.
-- Only the exported English pipeline has been tested. It can differ from Python NeMo on ambiguous number readings, capitalization and punctuation. It does not implement optional Moses punctuation processing, audio-based selection or inverse normalization.
+- Rust can differ from Python NeMo on ambiguous number readings, gender, capitalization and punctuation. Coverage varies by language. The library does not implement optional Moses punctuation processing, audio-based selection or inverse normalization.
 - `Fst::read` and `Fst::rewrite` also work with individual trusted OpenFst vector files with tropical weights and byte labels. Label zero is epsilon, so embedded NUL is unsupported. Avoid negative-cost input-epsilon cycles. Extract individual graphs before loading FAR archives.
 
 ## Tests
 
 ```sh
 cargo test --release
-# After exporting the English graphs
-cargo test --release --test english -- --ignored
+# After exporting all five sets of graphs
+cargo test --release -- --include-ignored
 ```
+
+### Streaming benchmark
+
+[benchmark.rs](examples/benchmark.rs) reads one JSON object per line, for example `{"id":"a","language":"es","turns":["3,14"]}`. It checks streaming against whole-text Rust output and emits JSONL with either an error or the normalized text and timing fields.
+
+```sh
+cargo run --release --example benchmark < benchmark_multilingual.jsonl > results.jsonl
+```
+
+The `ns` field measures elapsed time from stream creation through finish, including one push per Unicode scalar. The first non-whitespace emission is measured in input characters (`first_chars`) and microseconds (`first_us`). Both fields are null when no text is emitted before finish. Inputs are replayed as fast as possible. Loading graphs, JSON handling, upstream text generation and audio synthesis are excluded.
 
 ## License
 

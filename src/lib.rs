@@ -1,4 +1,4 @@
-//! Offline and incremental text normalization with exported NeMo English grammars.
+//! Offline and incremental text normalization with exported NeMo grammars.
 mod fst;
 mod token;
 
@@ -11,11 +11,11 @@ use std::path::Path;
 pub struct Normalizer {
     classifier: Fst,
     verbalizer: Fst,
-    post: Fst,
+    post: Option<Fst>,
 }
 
 impl Normalizer {
-    /// Read classify.fst, verbalize.fst and post.fst from a grammar directory.
+    /// Read classify.fst, verbalize.fst and optional post.fst from a grammar directory.
     pub fn load(directory: impl AsRef<Path>) -> Result<Self> {
         let read = |name: &str| {
             let path = directory.as_ref().join(name);
@@ -24,7 +24,12 @@ impl Normalizer {
         Ok(Self {
             classifier: read("classify.fst")?,
             verbalizer: read("verbalize.fst")?,
-            post: read("post.fst")?,
+            post: directory
+                .as_ref()
+                .join("post.fst")
+                .try_exists()?
+                .then(|| read("post.fst"))
+                .transpose()?,
         })
     }
 
@@ -41,7 +46,7 @@ impl Normalizer {
         Stream {
             classifier: self.classifier.machine(),
             verbalizer: self.verbalizer.machine(),
-            post: self.post.machine(),
+            post: self.post.as_ref().map(Fst::machine),
             started: false,
             spoken: false,
             whitespace: String::new(),
@@ -55,7 +60,7 @@ impl Normalizer {
 pub struct Stream<'a> {
     classifier: Machine<'a>,
     verbalizer: Machine<'a>,
-    post: Machine<'a>,
+    post: Option<Machine<'a>>,
     started: bool,
     spoken: bool,
     whitespace: String,
@@ -100,9 +105,9 @@ impl Stream<'_> {
                 "incomplete tagged token"
             );
         }
-        if self.spoken {
+        if let Some(post) = self.post.as_mut().filter(|_| self.spoken) {
             ensure!(
-                self.post.step(0, &mut self.output),
+                post.step(0, &mut self.output),
                 "postprocessor rejected final text"
             );
         }
@@ -151,19 +156,19 @@ impl Stream<'_> {
             let spoken = spoken.context("no accepted field ordering")?;
             self.tagged.drain(..used);
             for word in spoken.split(' ').filter(|s| !s.is_empty()) {
-                if self.spoken {
-                    ensure!(
-                        self.post.step(b' ', &mut self.output),
-                        "postprocessor rejected separator"
-                    );
+                let space = self.spoken.then_some(b' ');
+                let bytes = space.into_iter().chain(word.bytes());
+                if let Some(post) = &mut self.post {
+                    for byte in bytes {
+                        ensure!(
+                            post.step(byte, &mut self.output),
+                            "postprocessor rejected text"
+                        );
+                    }
+                } else {
+                    self.output.extend(bytes);
                 }
                 self.spoken = true;
-                for c in word.bytes() {
-                    ensure!(
-                        self.post.step(c, &mut self.output),
-                        "postprocessor rejected text"
-                    );
-                }
             }
         }
         Ok(())
