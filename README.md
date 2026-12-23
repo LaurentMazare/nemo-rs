@@ -22,7 +22,7 @@ done
 
 All five languages require `classify.fst` and `verbalize.fst`. English and Portuguese also export `post.fst`. Rust applies it when present. French, German and Spanish keep NeMo's default spacing, which can include spaces before punctuation.
 
-Generated graphs are ignored by Git. For reproducible deployments, version the actual files as a set. Rebuilding can change the ordering of competing paths and affect outputs such as domain name capitalization.
+The `grammars/` directory is ignored by Git. For reproducible deployments, version the actual files as a set. Rebuilding can change the ordering of competing paths and affect outputs such as domain name capitalization.
 
 ## Run in Rust
 
@@ -95,6 +95,7 @@ The Rust reader decodes the exported graphs directly into flat arrays. At load t
 - `Fst::read` and `Fst::rewrite` also work with individual trusted little-endian OpenFst vector files (version 2, standard arcs) with tropical weights and byte labels. Label zero is epsilon, so embedded NUL is unsupported. Avoid negative-cost input-epsilon cycles. Extract individual graphs before loading FAR archives.
 
 ## Tests
+The default suite tests whole-text and streaming normalization using compressed French graphs. It runs without Python or a local export. Zstandard is a dev dependency only. See [how to regenerate the fixtures](tests/fixtures/fr/README.md).
 
 ```sh
 cargo test --release
