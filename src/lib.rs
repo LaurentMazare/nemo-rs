@@ -16,19 +16,28 @@ pub struct Normalizer {
 }
 
 impl Normalizer {
+    /// Assemble a classifier, verbalizer and optional postprocessor from the same grammar.
+    pub fn new(classifier: Fst, verbalizer: Fst, post: Option<Fst>) -> Self {
+        Self {
+            classifier,
+            verbalizer,
+            post,
+        }
+    }
+
     /// Read classify.fst, verbalize.fst and optional post.fst from a grammar directory.
     pub fn load(directory: impl AsRef<Path>) -> Result<Self> {
         let read = |name: &str| Fst::read(directory.as_ref().join(name));
-        Ok(Self {
-            classifier: read("classify.fst")?,
-            verbalizer: read("verbalize.fst")?,
-            post: directory
+        Ok(Self::new(
+            read("classify.fst")?,
+            read("verbalize.fst")?,
+            directory
                 .as_ref()
                 .join("post.fst")
                 .try_exists()?
                 .then(|| read("post.fst"))
                 .transpose()?,
-        })
+        ))
     }
 
     /// Normalize one utterance with the same pipeline as streaming.
