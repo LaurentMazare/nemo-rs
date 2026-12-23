@@ -111,6 +111,12 @@ pub struct Fst {
     masks: Vec<[u64; 4]>,
 }
 impl Fst {
+    /// Decode a trusted OpenFst vector file from memory, in the same format as [`Self::read`].
+    /// The resulting graph owns its data. Invalid encodings return [`Error::Io`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Ok(reader::decode(bytes)?)
+    }
+
     /// Load a trusted OpenFst vector file. Input epsilon cycles must have nonnegative cost.
     pub fn read(file: impl AsRef<Path>) -> Result<Self> {
         let path = file.as_ref();

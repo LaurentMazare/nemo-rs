@@ -167,6 +167,15 @@ mod tests {
     }
 
     #[test]
+    fn in_memory_graph_owns_its_data() {
+        let graph = Fst::from_bytes(&fixture(0)).unwrap();
+        assert_eq!(graph.rewrite("ab").unwrap().as_deref(), Some("xz"));
+        assert!(
+            matches!(Fst::from_bytes(&[]), Err(crate::Error::Io(e)) if e.kind() == ErrorKind::InvalidData)
+        );
+    }
+
+    #[test]
     fn symbol_tables_and_alignment_flag() {
         for flags in 0..=7 {
             let g = decode(&fixture(flags)).unwrap();
